@@ -69,11 +69,14 @@ jobs:
           PY
 
   initialize:
-    name: 应用设置并回读
+    name: 初始化仓库并清理一次性工作流
     needs: inspect
     if: needs.inspect.outputs.name != ''
     runs-on: ubuntu-latest
     environment: management
+    env:
+      TARGET_ID: ${{ inputs.repository_id }}
+      TARGET_NAME: ${{ needs.inspect.outputs.name }}
     steps:
       - name: 仅为已验证的目标仓库签发短期令牌
         id: app
@@ -87,8 +90,6 @@ jobs:
       - name: 初始化发布环境、仓库选项和变量
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          TARGET_ID: ${{ inputs.repository_id }}
-          TARGET_NAME: ${{ needs.inspect.outputs.name }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess, time
@@ -135,12 +136,14 @@ jobs:
                   or repo["full_name"] != full_name or repo["visibility"] != "public"
                   or (repo.get("template_repository") or {}).get("id") != 1480994993):
               raise SystemExit("目标仓库身份发生变化")
+          expected = {"PUBLISH_OWNER_ID": str(repo["owner"]["id"]), "PUBLISH_REPOSITORY_ID": target}
           current = variables()
           if current.get("REPOSITORY_INITIALIZED") == "true":
-              print("已初始化，保留后续手工调整")
+              if any(current.get(k) != v for k, v in expected.items()):
+                  raise SystemExit("发布身份已变化，保留现有设置和工作流")
+              print("已初始化，保留后续手工调整，仅检查一次性工作流")
               raise SystemExit(0)
 
-          expected = {"PUBLISH_OWNER_ID": str(repo["owner"]["id"]), "PUBLISH_REPOSITORY_ID": target}
           for name, value in {**expected, "REPOSITORY_INITIALIZED": "true"}.items():
               if name in current and current[name] != value:
                   raise SystemExit(f"{name} 与预期不符，停止初始化")
@@ -179,4 +182,66 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(f"已初始化 [{full_name}](https://github.com/{full_name})。", file=out)
               print(f"在 PyPI 配置 GitHub 发布者时使用 {full_name}、publish.yml 和 pypi 环境。", file=out)
+          PY
+
+      - name: 移除默认分支上未改动的 init.yml
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TEMPLATE_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, subprocess
+          from datetime import datetime, timezone
+          from urllib.parse import quote
+
+          path = ".github/workflows/init.yml"
+          full_name = f"AUTO-MAS-Project/{os.environ['TARGET_NAME']}"
+          base = f"repos/{full_name}"
+
+          def get(endpoint):
+              return json.loads(subprocess.check_output(["gh", "api", base + endpoint]))
+
+          def report(message):
+              print(message)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+                  print(message, file=out)
+
+          repo = get("")
+          age = (datetime.now(timezone.utc) - datetime.fromisoformat(repo["created_at"])).total_seconds()
+          if (str(repo["id"]) != os.environ["TARGET_ID"] or repo["owner"]["id"] != 231444168
+                  or not 0 <= age <= 86400 or repo["full_name"] != full_name
+                  or repo["is_template"] or repo["fork"] or repo["archived"] or repo["visibility"] != "public"
+                  or (repo.get("template_repository") or {}).get("id") != 1480994993):
+              raise SystemExit("目标仓库身份发生变化，停止清理")
+          branch = repo["default_branch"]
+          tree = get(f"/git/trees/heads/{quote(branch)}?recursive=1")
+          entry = next((item for item in tree["tree"] if item["path"] == path), None)
+          if entry is None:
+              if tree["truncated"]:
+                  raise SystemExit("文件列表不完整，无法确认 init.yml 是否存在")
+              report("默认分支已无 init.yml，无需清理。")
+              raise SystemExit(0)
+          if entry["type"] != "blob" or entry["mode"] != "100644" or entry["size"] > 1024 * 1024:
+              report("::warning::init.yml 类型、权限或大小异常，已保留。")
+              raise SystemExit(0)
+
+          # 模板和目标仓库可能使用不同的 Git 对象格式，按文件内容比较。
+          template = json.loads(subprocess.check_output(
+              ["gh", "api", f"repositories/1480994993/contents/{path}"],
+              env={**os.environ, "GH_TOKEN": os.environ["TEMPLATE_TOKEN"]},
+          ))
+          blob = get(f"/git/blobs/{entry['sha']}")
+          if (template["type"] != "file" or template["encoding"] != "base64"
+                  or blob["encoding"] != "base64" or not template["content"]
+                  or base64.b64decode(blob["content"]) != base64.b64decode(template["content"])):
+              report("::warning::init.yml 与官方模板不同，已保留，请维护者核对。")
+              raise SystemExit(0)
+
+          # 删除时绑定刚核对过的文件版本。如果期间被修改，让 GitHub 拒绝请求。
+          payload = {"branch": branch, "sha": entry["sha"], "message": "chore: 移除已完成的仓库初始化工作流"}
+          result = json.loads(subprocess.check_output(
+              ["gh", "api", "--method", "DELETE", f"{base}/contents/{path}", "--input", "-"],
+              input=json.dumps(payload).encode(),
+          ))
+          report(f"已移除默认分支上的 init.yml。查看[清理提交]({result['commit']['html_url']})。")
           PY
