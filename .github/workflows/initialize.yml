@@ -1,0 +1,169 @@
+name: 初始化新插件仓库
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository_id:
+        description: 新插件仓库的数字 ID
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: initialize-${{ inputs.repository_id }}
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    name: 验证新仓库来源
+    if: >-
+      github.repository_owner_id == '231444168' &&
+      github.repository_id == '1501086220' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.target.outputs.name }}
+    steps:
+      - id: target
+        name: 核对组织、模板、名称与创建时间
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ID: ${{ inputs.repository_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, time
+          from datetime import datetime, timezone
+
+          target = os.environ["TARGET_ID"]
+          if not re.fullmatch(r"[1-9][0-9]{0,18}", target):
+              raise SystemExit("只接受数字仓库 ID")
+          for attempt in range(4):
+              # 模板来源在新建仓库后可能稍晚出现。
+              result = subprocess.run(["gh", "api", f"repositories/{target}"], capture_output=True)
+              if result.returncode == 0:
+                  repo = json.loads(result.stdout)
+                  age = (datetime.now(timezone.utc) - datetime.fromisoformat(repo["created_at"])).total_seconds()
+                  if not (
+                      str(repo["id"]) == target and repo["owner"]["id"] == 231444168
+                      and repo["visibility"] == "public" and not repo["archived"]
+                      and not repo["fork"] and not repo["is_template"] and 0 <= age <= 86400
+                      and re.fullmatch(r"auto-mas-plugin-(game|script|tool|suite)-[a-z0-9]+(?:-[a-z0-9]+)*", repo["name"])
+                  ):
+                      print("跳过：不符合本组织新建公开插件仓库的条件")
+                      break
+                  template = repo.get("template_repository")
+                  if template:
+                      if template["id"] != 1480994993:
+                          print("跳过：来源不是官方插件模板")
+                          break
+                      print(f"已确认 {repo['full_name']} ({target})")
+                      with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                          print(f"name={repo['name']}", file=out)
+                      break
+              if attempt < 3:
+                  time.sleep(5 * (attempt + 1))
+          else:
+              raise SystemExit("无法确认仓库或模板来源，请稍后重试")
+          PY
+
+  initialize:
+    name: 应用设置并回读
+    needs: inspect
+    if: needs.inspect.outputs.name != ''
+    runs-on: ubuntu-latest
+    environment: management
+    steps:
+      - name: 仅为已验证的目标仓库签发短期令牌
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.inspect.outputs.name }}
+
+      - name: 初始化发布环境、仓库选项和变量
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TARGET_ID: ${{ inputs.repository_id }}
+          TARGET_NAME: ${{ needs.inspect.outputs.name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          target = os.environ["TARGET_ID"]
+          full_name = f"AUTO-MAS-Project/{os.environ['TARGET_NAME']}"
+          base = f"repos/{full_name}"
+
+          def api(path="", method="GET", data=None):
+              cmd = ["gh", "api", "--method", method, base + path]
+              if data is not None:
+                  cmd += ["--input", "-"]
+              result = subprocess.check_output(cmd, input=json.dumps(data).encode() if data is not None else None)
+              return json.loads(result) if result.strip() else None
+
+          def variables():
+              pages = subprocess.check_output(["gh", "api", "--paginate", "--slurp", base + "/actions/variables"])
+              return {v["name"]: v["value"] for page in json.loads(pages) for v in page["variables"]}
+
+          def set_variable(name, value):
+              if name in current:
+                  if current[name] != value:
+                      raise SystemExit(f"{name} 已有不同的值，请维护者核对")
+                  return
+              api("/actions/variables", "POST", {"name": name, "value": value})
+
+          def has_environment():
+              # 公开仓库的环境可匿名读取，不为 App 增加 Actions 权限。
+              try:
+                  with urlopen(f"https://api.github.com/{base}/environments/pypi", timeout=20) as response:
+                      if json.load(response)["name"].casefold() != "pypi":
+                          raise SystemExit("环境名称回读不符")
+                      return True
+              except HTTPError as error:
+                  if error.code != 404:
+                      raise
+                  return False
+
+          repo = api()
+          if (str(repo["id"]) != target or repo["owner"]["id"] != 231444168
+                  or repo["archived"] or repo["fork"] or repo["is_template"]
+                  or repo["full_name"] != full_name or repo["visibility"] != "public"
+                  or (repo.get("template_repository") or {}).get("id") != 1480994993):
+              raise SystemExit("目标仓库身份发生变化")
+          current = variables()
+          if current.get("REPOSITORY_INITIALIZED") == "true":
+              print("已初始化，保留后续手工调整")
+              raise SystemExit(0)
+
+          expected = {"PUBLISH_OWNER_ID": str(repo["owner"]["id"]), "PUBLISH_REPOSITORY_ID": target}
+          for name, value in {**expected, "REPOSITORY_INITIALIZED": "true"}.items():
+              if name in current and current[name] != value:
+                  raise SystemExit(f"{name} 与预期不符，停止初始化")
+          settings = {
+              "has_issues": False, "has_wiki": False, "has_projects": False, "has_discussions": False,
+              "allow_merge_commit": False, "allow_rebase_merge": False, "allow_squash_merge": True,
+              "delete_branch_on_merge": True,
+          }
+          if not has_environment():
+              api("/environments/pypi", "PUT", {})
+          api(method="PATCH", data=settings)
+          for name, value in expected.items():
+              set_variable(name, value)
+          actual = api()
+          if any(actual.get(k) != v for k, v in settings.items()) or not has_environment():
+              raise SystemExit("仓库设置或 pypi 环境回读不一致")
+          saved = variables()
+          if any(saved.get(k) != v for k, v in expected.items()):
+              raise SystemExit("发布变量回读不一致")
+          set_variable("REPOSITORY_INITIALIZED", "true")
+          if variables().get("REPOSITORY_INITIALIZED") != "true":
+              raise SystemExit("初始化标记写入失败")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"已初始化 [{full_name}](https://github.com/{full_name})。", file=out)
+              print(f"在 PyPI 配置 GitHub 发布者时使用 {full_name}、publish.yml 和 pypi 环境。", file=out)
+          PY
