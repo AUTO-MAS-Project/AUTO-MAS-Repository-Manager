@@ -91,7 +91,7 @@ jobs:
           TARGET_NAME: ${{ needs.inspect.outputs.name }}
         run: |
           python3 - <<'PY'
-          import json, os, subprocess
+          import json, os, subprocess, time
           from urllib.error import HTTPError
           from urllib.request import urlopen
 
@@ -154,15 +154,28 @@ jobs:
           api(method="PATCH", data=settings)
           for name, value in expected.items():
               set_variable(name, value)
-          actual = api()
-          if any(actual.get(k) != v for k, v in settings.items()) or not has_environment():
-              raise SystemExit("仓库设置或 pypi 环境回读不一致")
-          saved = variables()
-          if any(saved.get(k) != v for k, v in expected.items()):
-              raise SystemExit("发布变量回读不一致")
+
+          # GitHub 在写入后可能短暂返回旧值。只重试读取，不重复提交修改。
+          def verify(required, *, check_repo):
+              for delay in (0, 3, 7, 15, 25):
+                  time.sleep(delay)
+                  saved = variables()
+                  pending = [k for k, v in required.items() if saved.get(k) != v]
+                  if check_repo:
+                      actual = api()
+                      if str(actual["id"]) != target:
+                          raise SystemExit("目标仓库身份发生变化")
+                      pending.extend(k for k, v in settings.items() if actual.get(k) != v)
+                      if not has_environment():
+                          pending.append("pypi")
+                  if not pending:
+                      return
+                  print("等待回读：" + ", ".join(pending))
+              raise SystemExit("回读超时，请核对：" + ", ".join(pending))
+
+          verify(expected, check_repo=True)
           set_variable("REPOSITORY_INITIALIZED", "true")
-          if variables().get("REPOSITORY_INITIALIZED") != "true":
-              raise SystemExit("初始化标记写入失败")
+          verify({"REPOSITORY_INITIALIZED": "true"}, check_repo=False)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
               print(f"已初始化 [{full_name}](https://github.com/{full_name})。", file=out)
               print(f"在 PyPI 配置 GitHub 发布者时使用 {full_name}、publish.yml 和 pypi 环境。", file=out)
